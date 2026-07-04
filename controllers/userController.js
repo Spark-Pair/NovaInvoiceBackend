@@ -3,6 +3,27 @@ import User from "../models/User.js";
 import Entity from "../models/Entity.js";
 import UserSession from "../models/UserSession.js";
 
+const JWT_EXPIRES_IN = "7d";
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SESSION_STALE_MS = 24 * 60 * 60 * 1000;
+
+const sessionExpiryDate = () => new Date(Date.now() + SESSION_TTL_MS);
+
+const expireInactiveSessions = (userId) =>
+  UserSession.updateMany(
+    {
+      user: userId,
+      isActive: true,
+      $or: [
+        { expiresAt: { $exists: false } },
+        { expiresAt: { $lte: new Date() } },
+        { lastSeenAt: { $exists: false } },
+        { lastSeenAt: { $lte: new Date(Date.now() - SESSION_STALE_MS) } },
+      ],
+    },
+    { isActive: false, loggedOutAt: new Date() }
+  );
+
 // GET /api/users
 export const getAllUsers = async (req, res, next) => {
   try {
@@ -15,6 +36,19 @@ export const getAllUsers = async (req, res, next) => {
 
 export const getAdmins = async (req, res, next) => {
   try {
+    await UserSession.updateMany(
+      {
+        isActive: true,
+        $or: [
+          { expiresAt: { $exists: false } },
+          { expiresAt: { $lte: new Date() } },
+          { lastSeenAt: { $exists: false } },
+          { lastSeenAt: { $lte: new Date(Date.now() - SESSION_STALE_MS) } },
+        ],
+      },
+      { isActive: false, loggedOutAt: new Date() }
+    );
+
     const admins = await User.find({ role: "admin" })
       .select("name username role isActive createdAt updatedAt")
       .sort({ createdAt: -1 })
@@ -192,14 +226,16 @@ export const resetAdminPassword = async (req, res, next) => {
 // Generate JWT
 const generateToken = (id) => {
   return jwt.sign({ id }, process.env.JWT_SECRET, {
-    expiresIn: "7d",
+    expiresIn: JWT_EXPIRES_IN,
   });
 };
 
 // POST /api/users/login
 export const loginUser = async (req, res, next) => {
   try {
-    const { username, password, forceLogin = false } = req.body;
+    const username = String(req.body.username || "").trim().toLowerCase();
+    const password = String(req.body.password || "");
+    const forceLogin = req.body.forceLogin === true || req.body.forceLogin === "true";
 
     const user = await User.findOne({ username });
     if (!user || !(await user.matchPassword(password))) {
@@ -219,19 +255,14 @@ export const loginUser = async (req, res, next) => {
     }
 
     // 🚫 Check for active session
+    await expireInactiveSessions(user._id);
+
     const activeSession = await UserSession.findOne({
       user: user._id,
       isActive: true,
     });
 
     if (activeSession) {
-      if (user.role !== "dev") {
-        return res.status(403).json({
-          code: "ACTIVE_SESSION",
-          message: "This account is already logged in somewhere else",
-        });
-      }
-
       if (!forceLogin) {
         return res.status(409).json({
           code: "ACTIVE_SESSION",
@@ -241,12 +272,8 @@ export const loginUser = async (req, res, next) => {
 
       await UserSession.updateMany(
         { user: user._id, isActive: true },
-        { isActive: false, loggedOutAt: new Date() }
+        { $set: { isActive: false, loggedOutAt: new Date() } }
       );
-    } else if (forceLogin && user.role !== "dev") {
-      return res.status(403).json({
-        message: "Force login is only available to developer accounts",
-      });
     }
 
     // ✅ No active session → allow login
@@ -257,6 +284,8 @@ export const loginUser = async (req, res, next) => {
       token,
       ipAddress: req.ip,
       userAgent: req.headers["user-agent"],
+      lastSeenAt: new Date(),
+      expiresAt: sessionExpiryDate(),
     });
 
     res.status(200).json({

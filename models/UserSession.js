@@ -17,10 +17,20 @@ const userSessionSchema = new mongoose.Schema(
       type: Date,
       default: Date.now,
     },
+    lastSeenAt: {
+      type: Date,
+      default: Date.now,
+    },
+    expiresAt: {
+      type: Date,
+      required: true,
+      index: true,
+    },
     loggedOutAt: Date,
     isActive: {
       type: Boolean,
       default: true,
+      index: true,
     },
   },
   { timestamps: true }

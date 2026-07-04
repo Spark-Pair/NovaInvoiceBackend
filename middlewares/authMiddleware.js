@@ -3,6 +3,8 @@ import User from '../models/User.js';
 import UserSession from '../models/UserSession.js';
 import Entity from '../models/Entity.js';
 
+const SESSION_STALE_MS = 24 * 60 * 60 * 1000;
+
 export const protect = async (req, res, next) => {
   let token;
 
@@ -32,6 +34,16 @@ export const protect = async (req, res, next) => {
       return res.status(401).json({ message: 'Session expired or logged out' });
     }
 
+    const now = new Date();
+    const staleBefore = new Date(Date.now() - SESSION_STALE_MS);
+
+    if (!session.expiresAt || !session.lastSeenAt || session.expiresAt <= now || session.lastSeenAt <= staleBefore) {
+      session.isActive = false;
+      session.loggedOutAt = now;
+      await session.save();
+      return res.status(401).json({ message: 'Session expired or logged out' });
+    }
+
     // 👤 Load user
     const user = await User.findById(decoded.id).select('-password');
     if (!user) {
@@ -48,11 +60,21 @@ export const protect = async (req, res, next) => {
     }
 
     // ✅ Attach to request
+    session.lastSeenAt = now;
+    await session.save();
+
     req.user = user;
     req.session = session;
 
     next();
   } catch (error) {
+    if (token) {
+      await UserSession.updateOne(
+        { token, isActive: true },
+        { isActive: false, loggedOutAt: new Date() }
+      );
+    }
+
     return res.status(401).json({ message: 'Invalid or expired token' });
   }
 };
